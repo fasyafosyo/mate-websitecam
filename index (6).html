@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="color-scheme" content="dark" />
+<title>MATE — Air Quality Enforcement Dashboard</title>
+
+<!-- Tailwind CSS via CDN (no build step needed) -->
+<script src="https://cdn.tailwindcss.com"></script>
+
+<!-- Google Fonts: Space Grotesk (headers/display) + IBM Plex Mono (data readouts, feels like instrument telemetry) -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+<script>
+  // Extend Tailwind's default theme with our own "instrument panel" color palette
+  // and font families, so we can use classes like bg-graphite, text-teal-safe, font-mono-data, etc.
+  tailwind.config = {
+    theme: {
+      extend: {
+        colors: {
+          graphite:   '#0A0D10', // main background — near-black
+          panel:      '#12171C', // card / panel background
+          panel2:     '#161C22', // slightly lighter panel (nested elements)
+          line:       '#1F2A30', // hairline borders
+          gridline:   '#182025', // faint map grid lines
+          muted:      '#7C8B93', // secondary text
+          safe:       '#2DD4BF', // teal — "safe" readings
+          warn:       '#F5A623', // amber — caution
+          danger:     '#F5484B', // signal red — spike / alert
+        },
+        fontFamily: {
+          display: ['"Space Grotesk"', 'sans-serif'],
+          data: ['"IBM Plex Mono"', 'monospace'],
+        },
+      },
+    },
+  };
+</script>
+
+<style>
+  /* ---------- Custom animations that Tailwind's utility classes can't express ---------- */
+
+  /* Slow rotating radar sweep used behind the Live Incident Map */
+  @keyframes radar-sweep {
+    from { transform: rotate(0deg); }
+    to   { transform: rotate(360deg); }
+  }
+  .radar-sweep {
+    animation: radar-sweep 6s linear infinite;
+  }
+
+  /* Expanding "ping" rings around an alert marker on the map */
+  @keyframes ping-ring {
+    0%   { transform: scale(0.6); opacity: 0.8; }
+    100% { transform: scale(2.6); opacity: 0; }
+  }
+  .ping-ring {
+    animation: ping-ring 1.6s cubic-bezier(0,0,0.2,1) infinite;
+  }
+
+  /* Slow blink for "ALERT" tag text */
+  @keyframes blink-alert {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: 0.25; }
+  }
+  .blink-alert {
+    animation: blink-alert 1s ease-in-out infinite;
+  }
+
+  /* Soft breathing glow for the "System Status: Active" dot */
+  @keyframes breathe {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(45,212,191,0.5); }
+    50%      { box-shadow: 0 0 0 6px rgba(45,212,191,0); }
+  }
+  .breathe { animation: breathe 2s ease-in-out infinite; }
+
+  @keyframes breathe-danger {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(245,72,75,0.55); }
+    50%      { box-shadow: 0 0 0 6px rgba(245,72,75,0); }
+  }
+  .breathe-danger { animation: breathe-danger 1.1s ease-in-out infinite; }
+
+  /* Slide-in for newly added evidence cards / alert log rows */
+  @keyframes slide-in {
+    from { opacity: 0; transform: translateY(-8px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  .slide-in { animation: slide-in 0.35s ease-out; }
+
+  /* Faint scanline overlay texture on the map panel, for a "monitoring station" feel */
+  .scanlines {
+    background-image: repeating-linear-gradient(
+      to bottom,
+      rgba(255,255,255,0.025) 0px,
+      rgba(255,255,255,0.025) 1px,
+      transparent 1px,
+      transparent 3px
+    );
+  }
+
+  /* Custom thin scrollbar for the alert log panel */
+  .thin-scroll::-webkit-scrollbar { width: 6px; }
+  .thin-scroll::-webkit-scrollbar-track { background: transparent; }
+  .thin-scroll::-webkit-scrollbar-thumb { background: #263138; border-radius: 4px; }
+
+  body { background-color: #0A0D10; }
+</style>
+</head>
+
+<body class="font-display text-slate-100 min-h-screen">
+
+<div class="max-w-[1440px] mx-auto px-4 md:px-8 py-6">
+
+  <!-- ============================== HEADER ============================== -->
+  <header class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 pb-6 border-b border-line mb-8">
+    <div>
+      <p class="text-xs tracking-[0.25em] text-muted font-data uppercase mb-1">Department of Environment · Field Ops</p>
+      <h1 class="text-2xl md:text-3xl font-bold tracking-tight text-slate-100">
+        MATE <span class="text-muted font-normal">— My Air Trace &amp; Enforcement</span>
+      </h1>
+      <p class="text-sm text-muted mt-1">Dispatcher Enforcement Dashboard</p>
+    </div>
+
+    <div class="flex items-center gap-6 font-data">
+      <!-- System status pill: green breathing dot = system healthy -->
+      <div id="statusPill" class="flex items-center gap-2 bg-panel border border-line rounded-full px-4 py-2">
+        <span id="statusDot" class="w-2.5 h-2.5 rounded-full bg-safe breathe"></span>
+        <span id="statusText" class="text-sm text-slate-100">System Status: <span class="text-safe font-semibold">Active</span></span>
+      </div>
+
+      <!-- Digital clock, updated every second by JS -->
+      <div class="bg-panel border border-line rounded-full px-4 py-2 text-sm">
+        <span id="liveClock" class="tabular-nums text-slate-100">--:--:--</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- ====================== MAIN METRICS SUITE ====================== -->
+  <section class="mb-8">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="text-sm font-semibold tracking-[0.2em] text-muted uppercase">Live Sensor Telemetry</h2>
+      <!-- The big red button that drives the whole demo -->
+      <button id="spikeBtn"
+        class="font-data text-xs md:text-sm bg-danger/10 hover:bg-danger/20 text-danger border border-danger/40 rounded-lg px-4 py-2 transition-colors flex items-center gap-2">
+        <span class="w-2 h-2 rounded-full bg-danger breathe-danger"></span>
+        Simulate Pollution Spike
+      </button>
+    </div>
+
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+
+      <!-- PM2.5 CARD -->
+      <div id="pm25Card" class="bg-panel border border-line rounded-2xl p-5 transition-all duration-500">
+        <div class="flex items-start justify-between">
+          <div>
+            <p class="text-xs text-muted font-data uppercase tracking-wider">PM2.5 — Fine Particulate</p>
+            <p class="mt-2 font-data text-4xl font-semibold tabular-nums text-slate-100">
+              <span id="pm25Value">18</span><span class="text-lg text-muted ml-1">µg/m³</span>
+            </p>
+          </div>
+          <span id="pm25Badge" class="text-[11px] font-data uppercase tracking-wide px-2.5 py-1 rounded-full bg-safe/10 text-safe border border-safe/30">Safe</span>
+        </div>
+        <div class="mt-4 h-1.5 rounded-full bg-panel2 overflow-hidden">
+          <div id="pm25Bar" class="h-full bg-safe transition-all duration-500" style="width: 18%"></div>
+        </div>
+        <p class="text-xs text-muted mt-2">WHO 24h guideline: 15 µg/m³</p>
+      </div>
+
+      <!-- PM10 CARD -->
+      <div id="pm10Card" class="bg-panel border border-line rounded-2xl p-5 transition-all duration-500">
+        <div class="flex items-start justify-between">
+          <div>
+            <p class="text-xs text-muted font-data uppercase tracking-wider">PM10 — Coarse Particulate</p>
+            <p class="mt-2 font-data text-4xl font-semibold tabular-nums text-slate-100">
+              <span id="pm10Value">34</span><span class="text-lg text-muted ml-1">µg/m³</span>
+            </p>
+          </div>
+          <span id="pm10Badge" class="text-[11px] font-data uppercase tracking-wide px-2.5 py-1 rounded-full bg-safe/10 text-safe border border-safe/30">Safe</span>
+        </div>
+        <div class="mt-4 h-1.5 rounded-full bg-panel2 overflow-hidden">
+          <div id="pm10Bar" class="h-full bg-safe transition-all duration-500" style="width: 24%"></div>
+        </div>
+        <p class="text-xs text-muted mt-2">WHO 24h guideline: 45 µg/m³</p>
+      </div>
+
+      <!-- CO CARD -->
+      <div id="coCard" class="bg-panel border border-line rounded-2xl p-5 transition-all duration-500">
+        <div class="flex items-start justify-between">
+          <div>
+            <p class="text-xs text-muted font-data uppercase tracking-wider">CO — Carbon Monoxide</p>
+            <p class="mt-2 font-data text-4xl font-semibold tabular-nums text-slate-100">
+              <span id="coValue">0.6</span><span class="text-lg text-muted ml-1">ppm</span>
+            </p>
+          </div>
+          <span id="coBadge" class="text-[11px] font-data uppercase tracking-wide px-2.5 py-1 rounded-full bg-safe/10 text-safe border border-safe/30">Safe</span>
+        </div>
+        <div class="mt-4 h-1.5 rounded-full bg-panel2 overflow-hidden">
+          <div id="coBar" class="h-full bg-safe transition-all duration-500" style="width: 12%"></div>
+        </div>
+        <p class="text-xs text-muted mt-2">Action threshold: 9 ppm</p>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ================= MAP + EVIDENCE (left) / ALERT LOG (right) ================= -->
+  <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+
+    <!-- LEFT COLUMN: spans 2 of 3 on md+ screens -->
+    <div class="md:col-span-2 flex flex-col gap-6">
+
+      <!-- ===================== LIVE INCIDENT MAP (SINGLE HUB) ===================== -->
+      <section>
+        <h2 class="text-sm font-semibold tracking-[0.2em] text-muted uppercase mb-3">Live Incident Map — Node-01: Main Hub</h2>
+        <div class="relative bg-panel border border-line rounded-2xl p-4 overflow-hidden">
+
+          <!-- The "map" surface: a faint grid background representing the hub's coverage zone -->
+          <div id="mapSurface" class="scanlines relative w-full aspect-[16/9] rounded-xl border border-line/70 overflow-hidden"
+               style="background-color:#0D1216; background-image: linear-gradient(#182025 1px, transparent 1px), linear-gradient(90deg, #182025 1px, transparent 1px); background-size: 32px 32px;">
+
+            <!-- Rotating radar sweep (purely decorative, gives the "live monitoring" feel) -->
+            <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+              <div class="radar-sweep w-[140%] aspect-square rounded-full opacity-30"
+                   style="background: conic-gradient(from 0deg, rgba(45,212,191,0.35), transparent 40%);"></div>
+            </div>
+
+            <!-- The single hub marker is drawn dead-center by JS (see renderHub) -->
+            <div id="hubLayer" class="absolute inset-0"></div>
+
+          </div>
+
+          <!-- Hub info strip: identity, live status, coordinates -->
+          <div class="flex flex-wrap items-center justify-between gap-3 mt-4 px-1">
+            <div class="flex items-center gap-2 font-data text-sm">
+              <span class="text-muted">Hub ID:</span>
+              <span class="font-semibold text-slate-100">Node-01 · Main Hub</span>
+            </div>
+            <div id="hubStatusText" class="font-data text-sm text-safe font-semibold">● Online — Nominal</div>
+            <div class="font-data text-xs text-muted">3.1390° N, 101.6869° E</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== EVIDENCE LOG ===================== -->
+      <section>
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-sm font-semibold tracking-[0.2em] text-muted uppercase">Evidence Log — Captured Snapshots</h2>
+          <span id="evidenceCount" class="text-xs font-data text-muted">3 records</span>
+        </div>
+        <div id="evidenceGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <!-- Static seed cards; JS will prepend new ones here when a spike is simulated -->
+        </div>
+      </section>
+
+    </div>
+
+    <!-- RIGHT COLUMN: INCIDENT ALERT LOG PANEL -->
+    <aside class="md:col-span-1">
+      <h2 class="text-sm font-semibold tracking-[0.2em] text-muted uppercase mb-3">Incident Alert Log</h2>
+      <div class="bg-panel border border-line rounded-2xl p-4 h-full flex flex-col">
+        <p class="text-xs text-muted mb-3">Automated threshold alerts, most recent first.</p>
+        <ul id="alertLog" class="thin-scroll flex flex-col gap-2 overflow-y-auto pr-1" style="max-height: 640px;">
+          <!-- JS seeds a few historical alerts here on load, then prepends new ones -->
+        </ul>
+      </div>
+    </aside>
+
+  </div>
+
+  <footer class="text-center mt-10 pb-4 border-t border-line pt-5">
+    <p class="text-xs text-muted font-data">
+      MATE Dispatcher Console · Prototype build for academic demonstration · Not connected to live hardware
+    </p>
+    <p class="text-xs text-slate-300 font-data mt-1.5">
+      Developed by Marvel Kids — Group 87 | ETP1 Project Prototype
+    </p>
+  </footer>
+</div>
+
+<script>
+/* =====================================================================
+   MATE DASHBOARD — LOGIC
+   Metrics, the map, and the alert log below remain simulated for this
+   prototype. The Evidence Log, however, now attempts a REAL capture from
+   the ESP32-CAM hardware hub whenever a spike is simulated, falling back
+   to sample imagery if the camera can't be reached.
+   ===================================================================== */
+
+// IP address of the ESP32-CAM's onboard web server.
+// TODO: change this to your ESP32-CAM's actual IP address once flashed
+// (check the Serial Monitor output after boot, or your router's device list).
+const CAMERA_IP = "192.168.4.1";
+
+// ---------- 1. LIVE DIGITAL CLOCK ----------
+// Updates the header clock every second using the browser's own Date object.
+function tickClock() {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  document.getElementById('liveClock').textContent = `${hh}:${mm}:${ss}`;
+}
+tickClock();
+setInterval(tickClock, 1000);
+
+// Small helper to format a "14:32 PM"-style 12-hour timestamp for logs/evidence
+function formatTimestamp(date = new Date()) {
+  let h = date.getHours();
+  const m = String(date.getMinutes()).padStart(2, '0');
+  const s = String(date.getSeconds()).padStart(2, '0');
+  const period = h >= 12 ? 'PM' : 'AM';
+  h = h % 12; if (h === 0) h = 12;
+  return `${String(h).padStart(2,'0')}:${m}:${s} ${period}`;
+}
+
+// ---------- 2. MAIN HUB (used by the map) ----------
+// MATE's field deployment for this prototype is a single fixed sensor/camera
+// hub. Everything — telemetry, alerts, evidence captures — is attributed to it.
+const HUB = { id: 'Node-01', label: 'Main Hub', lat: 3.1390, lng: 101.6869 };
+
+// hubState.alert toggles between the hub's two visual states on the map:
+// a calm teal "online" pulse, or a red "alert" pulse with expanding rings.
+const hubState = { alert: false };
+
+// Draws the single hub marker dead-center on the map. Re-run whenever hubState changes.
+function renderHub() {
+  const layer = document.getElementById('hubLayer');
+  const statusText = document.getElementById('hubStatusText');
+  layer.innerHTML = '';
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center';
+
+  wrapper.innerHTML = hubState.alert
+    ? `
+      <div class="relative flex items-center justify-center w-6 h-6">
+        <span class="ping-ring absolute inline-flex h-full w-full rounded-full bg-danger/60"></span>
+        <span class="relative inline-flex rounded-full h-4 w-4 bg-danger border-2 border-graphite"></span>
+      </div>
+      <span class="blink-alert mt-2 text-xs font-data font-semibold text-danger bg-graphite/80 px-2 py-1 rounded">ALERT · ${HUB.label}</span>
+    `
+    : `
+      <div class="relative flex items-center justify-center w-6 h-6">
+        <span class="ping-ring absolute inline-flex h-full w-full rounded-full bg-safe/40"></span>
+        <span class="relative inline-flex rounded-full h-4 w-4 bg-safe border-2 border-graphite"></span>
+      </div>
+      <span class="mt-2 text-xs font-data font-semibold text-slate-100 bg-graphite/80 px-2 py-1 rounded">${HUB.id} · ${HUB.label}</span>
+    `;
+
+  layer.appendChild(wrapper);
+
+  // Keep the info-strip status readout under the map in sync with the marker
+  statusText.textContent = hubState.alert ? '● Alert — Payload Received' : '● Online — Nominal';
+  statusText.className = `font-data text-sm font-semibold ${hubState.alert ? 'text-danger' : 'text-safe'}`;
+}
+renderHub();
+
+// ---------- 3. METRIC STATE ----------
+// Central object holding the current "live" readings so we can update the DOM consistently.
+const metrics = {
+  pm25: { value: 18, safeMax: 35, spike: false },
+  pm10: { value: 34, safeMax: 80, spike: false },
+  co:   { value: 0.6, safeMax: 5, spike: false },
+};
+
+function updateCard(key, elIds, unit, decimals = 0) {
+  const m = metrics[key];
+  const valueEl = document.getElementById(elIds.value);
+  const badgeEl = document.getElementById(elIds.badge);
+  const barEl = document.getElementById(elIds.bar);
+  const cardEl = document.getElementById(elIds.card);
+
+  valueEl.textContent = m.value.toFixed(decimals);
+
+  const pct = Math.min(100, (m.value / (m.safeMax * 1.6)) * 100);
+  barEl.style.width = pct + '%';
+
+  if (m.spike) {
+    badgeEl.textContent = 'Spike Warning';
+    badgeEl.className = 'text-[11px] font-data uppercase tracking-wide px-2.5 py-1 rounded-full bg-danger/10 text-danger border border-danger/30';
+    barEl.className = 'h-full bg-danger transition-all duration-500';
+    cardEl.className = 'bg-panel border border-danger/60 rounded-2xl p-5 transition-all duration-500 shadow-[0_0_0_1px_rgba(245,72,75,0.15),0_0_24px_rgba(245,72,75,0.15)]';
+  } else {
+    badgeEl.textContent = 'Safe';
+    badgeEl.className = 'text-[11px] font-data uppercase tracking-wide px-2.5 py-1 rounded-full bg-safe/10 text-safe border border-safe/30';
+    barEl.className = 'h-full bg-safe transition-all duration-500';
+    cardEl.className = 'bg-panel border border-line rounded-2xl p-5 transition-all duration-500';
+  }
+}
+
+function refreshAllCards() {
+  updateCard('pm25', { value: 'pm25Value', badge: 'pm25Badge', bar: 'pm25Bar', card: 'pm25Card' }, 'µg/m³', 0);
+  updateCard('pm10', { value: 'pm10Value', badge: 'pm10Badge', bar: 'pm10Bar', card: 'pm10Card' }, 'µg/m³', 0);
+  updateCard('co',   { value: 'coValue',   badge: 'coBadge',   bar: 'coBar',   card: 'coCard'   }, 'ppm', 1);
+}
+refreshAllCards();
+
+// Gentle "random walk" so numbers feel alive even without a real spike.
+setInterval(() => {
+  if (!metrics.pm25.spike) metrics.pm25.value = Math.max(5, metrics.pm25.value + (Math.random() - 0.5) * 3);
+  if (!metrics.pm10.spike) metrics.pm10.value = Math.max(10, metrics.pm10.value + (Math.random() - 0.5) * 4);
+  if (!metrics.co.spike)   metrics.co.value   = Math.max(0.1, metrics.co.value + (Math.random() - 0.5) * 0.1);
+  refreshAllCards();
+}, 3000);
+
+// ---------- 4. ALERT LOG ----------
+const alertLogEl = document.getElementById('alertLog');
+
+function addAlertEntry(message, severity = 'warn') {
+  const li = document.createElement('li');
+  const colors = {
+    danger: { border: 'border-danger', text: 'text-danger' },
+    warn:   { border: 'border-warn',   text: 'text-warn'   },
+    safe:   { border: 'border-safe',   text: 'text-safe'   },
+  }[severity];
+
+  li.className = `slide-in bg-panel2 border-l-2 ${colors.border} rounded-r-lg px-3 py-2`;
+  li.innerHTML = `
+    <p class="text-xs font-data ${colors.text} font-semibold">${severity === 'danger' ? 'ALERT' : severity === 'safe' ? 'RESOLVED' : 'NOTICE'}</p>
+    <p class="text-sm text-slate-100 mt-0.5 leading-snug">${message}</p>
+  `;
+  alertLogEl.prepend(li);
+}
+
+// Seed a short history so the panel doesn't look empty on first load.
+addAlertEntry('Remote payload received at Main Hub — PM2.5 Exceeded — 14:32 PM', 'danger');
+addAlertEntry('Heartbeat check-in from Main Hub — signal nominal — 13:58 PM', 'warn');
+addAlertEntry('Main Hub reporting nominal readings — 12:10 PM', 'safe');
+
+// ---------- 5. EVIDENCE LOG ----------
+const evidenceGridEl = document.getElementById('evidenceGrid');
+const evidenceCountEl = document.getElementById('evidenceCount');
+let evidenceCount = 0;
+
+// Real sample photography (served from Unsplash's CDN) standing in for actual
+// camera-node captures. Two pools: "danger" = smoke / open burning caught mid-incident,
+// "safe" = a clear, normal outdoor view from a routine, non-alerted node.
+// Each URL uses Unsplash's standard delivery params (?auto=format&fit=crop&w=800&q=80)
+// to request a compressed, web-sized crop rather than the full-resolution original.
+const EVIDENCE_IMAGES = {
+  danger: [
+    'https://images.unsplash.com/photo-1726004478569-61b66fa2198b?auto=format&fit=crop&w=800&q=80', // wildfire smoke plume
+    'https://images.unsplash.com/photo-1740984430819-dd8b4e5288b6?auto=format&fit=crop&w=800&q=80', // field ablaze with smoke (open burning)
+  ],
+  safe: [
+    'https://images.unsplash.com/photo-1560799260-b737af7dd0fc?auto=format&fit=crop&w=800&q=80', // clear city skyline, blue sky
+    'https://images.unsplash.com/photo-1743650050124-78df792c751d?auto=format&fit=crop&w=800&q=80', // industrial building, clear sky
+  ],
+};
+
+// Builds the <img> markup for an evidence card. `pinnedUrl` can be a specific
+// Unsplash sample photo (used for the seeded historical cards) OR a live
+// capture URL from the ESP32-CAM hub (used when a spike is simulated).
+// Falls back to a plain dark tile with a caption if the image ever fails to
+// load in the browser, so the layout never breaks either way.
+function buildSnapshotImage(severity, pinnedUrl) {
+  const pool = EVIDENCE_IMAGES[severity] || EVIDENCE_IMAGES.safe;
+  const url = pinnedUrl || pool[Math.floor(Math.random() * pool.length)];
+  const alt = severity === 'danger'
+    ? 'Camera capture showing smoke from open burning'
+    : 'Camera capture showing a clear, normal outdoor scene';
+
+  return `
+    <img src="${url}" alt="${alt}" loading="lazy" class="w-full h-full object-cover"
+         onerror="this.onerror=null; this.replaceWith(Object.assign(document.createElement('div'), { className: 'w-full h-full flex items-center justify-center text-xs text-muted font-data', textContent: 'Image unavailable' }));" />
+  `;
+}
+
+function addEvidenceCard(severity, pinnedUrl) {
+  evidenceCount += 1;
+  evidenceCountEl.textContent = `${evidenceCount + 3} records`; // +3 for the seeded cards
+
+  const card = document.createElement('div');
+  card.className = 'slide-in bg-panel border border-line rounded-2xl overflow-hidden';
+
+  const badgeColor = severity === 'danger'
+    ? 'bg-danger/10 text-danger border-danger/30'
+    : 'bg-warn/10 text-warn border-warn/30';
+
+  card.innerHTML = `
+    <div class="aspect-video bg-graphite overflow-hidden">${buildSnapshotImage(severity, pinnedUrl)}</div>
+    <div class="p-3">
+      <div class="flex items-center justify-between mb-1">
+        <span class="text-xs font-data font-semibold text-slate-100">${HUB.id} · ${HUB.label}</span>
+        <span class="text-[10px] font-data uppercase px-2 py-0.5 rounded-full border ${badgeColor}">${severity === 'danger' ? 'Spike Capture' : 'Routine'}</span>
+      </div>
+      <p class="text-xs text-muted font-data">${formatTimestamp()}</p>
+      <p class="text-xs text-muted font-data mt-0.5">${HUB.lat.toFixed(4)}° N, ${HUB.lng.toFixed(4)}° E</p>
+    </div>
+  `;
+  evidenceGridEl.prepend(card);
+}
+
+// Seed 3 example evidence cards so the panel isn't empty on load — all captured
+// by the same Main Hub, since this prototype tracks a single fixed deployment.
+[
+  { severity: 'danger', time: '14:32:07 PM', url: EVIDENCE_IMAGES.danger[1] },
+  { severity: 'warn',   time: '13:15:44 PM', url: EVIDENCE_IMAGES.safe[0] },
+  { severity: 'warn',   time: '11:02:19 PM', url: EVIDENCE_IMAGES.safe[1] },
+].forEach(({ severity, time, url }) => {
+  const card = document.createElement('div');
+  card.className = 'bg-panel border border-line rounded-2xl overflow-hidden';
+  const badgeColor = severity === 'danger'
+    ? 'bg-danger/10 text-danger border-danger/30'
+    : 'bg-warn/10 text-warn border-warn/30';
+  card.innerHTML = `
+    <div class="aspect-video bg-graphite overflow-hidden">${buildSnapshotImage(severity, url)}</div>
+    <div class="p-3">
+      <div class="flex items-center justify-between mb-1">
+        <span class="text-xs font-data font-semibold text-slate-100">${HUB.id} · ${HUB.label}</span>
+        <span class="text-[10px] font-data uppercase px-2 py-0.5 rounded-full border ${badgeColor}">${severity === 'danger' ? 'Spike Capture' : 'Routine'}</span>
+      </div>
+      <p class="text-xs text-muted font-data">${time}</p>
+      <p class="text-xs text-muted font-data mt-0.5">${HUB.lat.toFixed(4)}° N, ${HUB.lng.toFixed(4)}° E</p>
+    </div>
+  `;
+  evidenceGridEl.appendChild(card);
+});
+
+// ---------- 6. "SIMULATE POLLUTION SPIKE" BUTTON ----------
+// This is the core interactive demo: pressing it walks through a full mock incident lifecycle.
+const spikeBtn = document.getElementById('spikeBtn');
+let spikeInProgress = false;
+
+spikeBtn.addEventListener('click', async () => {
+  if (spikeInProgress) return; // prevent stacking multiple spikes at once
+  spikeInProgress = true;
+  spikeBtn.disabled = true;
+  spikeBtn.classList.add('opacity-50', 'cursor-not-allowed');
+
+  // 1. Push readings into danger territory
+  metrics.pm25.value = 165 + Math.random() * 40;
+  metrics.pm25.spike = true;
+  metrics.co.value = 6 + Math.random() * 2;
+  metrics.co.spike = true;
+  refreshAllCards();
+
+  // 2. Flip the Main Hub marker on the map into its alert state (red, pinging)
+  hubState.alert = true;
+  renderHub();
+
+  // 3. Log the automated alert — this is the message the dispatcher actually sees
+  //    when a remote node's payload (sensor + camera data) reaches the hub.
+  addAlertEntry(`Remote payload received at Main Hub — PM2.5 Exceeded — ${formatTimestamp()}`, 'danger');
+
+  // 4. Attempt to pull a REAL snapshot from the ESP32-CAM's onboard web server.
+  //    We try a plain fetch() first purely as a reachability check — if the
+  //    camera is off, on a different network, or blocking the request via
+  //    CORS (no Access-Control-Allow-Origin header), fetch() throws and we
+  //    catch it below instead of letting the UI break.
+  let capturedImageUrl = null;
+  try {
+    const response = await fetch(`http://${CAMERA_IP}/capture`);
+    if (!response.ok) throw new Error(`Camera responded with HTTP ${response.status}`);
+
+    // Cache-bust with a timestamp so the <img> tag always requests the
+    // freshest frame instead of a browser-cached older capture.
+    capturedImageUrl = `http://${CAMERA_IP}/capture?t=` + new Date().getTime();
+  } catch (err) {
+    // Network unreachable, CORS-blocked, or the ESP32-CAM simply isn't
+    // plugged in yet during testing — fall back to sample smoke imagery
+    // so the Evidence Log still looks correct for a demo/presentation.
+    console.warn('ESP32-CAM capture unavailable, falling back to sample imagery:', err);
+    capturedImageUrl = null;
+  }
+
+  // 5. Capture "evidence" — either the real ESP32-CAM frame or the Unsplash
+  //    fallback appears at the top of the Evidence Log, attributed to the Main Hub.
+  addEvidenceCard('danger', capturedImageUrl);
+
+  // 6. After a short window, resolve the incident automatically (simulating dispatch response)
+  setTimeout(() => {
+    metrics.pm25.spike = false;
+    metrics.co.spike = false;
+    metrics.pm25.value = 20 + Math.random() * 5;
+    metrics.co.value = 0.6;
+    refreshAllCards();
+
+    hubState.alert = false;
+    renderHub();
+
+    addAlertEntry(`Incident at Main Hub acknowledged — levels returning to baseline — ${formatTimestamp()}`, 'safe');
+
+    spikeBtn.disabled = false;
+    spikeBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+    spikeInProgress = false;
+  }, 12000);
+});
+</script>
+
+</body>
+</html>
